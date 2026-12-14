@@ -46,17 +46,22 @@ func (g *fakeGossip) last() gossip.TPUSockets {
 type fakeShreds struct {
 	mu        sync.Mutex
 	receivers []*net.UDPAddr
+	fromSlot  uint64
 }
 
-func (f *fakeShreds) SetExtraReceivers(r []*net.UDPAddr) {
+func (f *fakeShreds) SetExtraReceivers(r []*net.UDPAddr, fromSlot uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.receivers = r
+	f.receivers, f.fromSlot = r, fromSlot
 }
 
-func (f *fakeShreds) get() []*net.UDPAddr {
+// get returns the receivers that get slot's shreds.
+func (f *fakeShreds) get(slot uint64) []*net.UDPAddr {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if slot < f.fromSlot {
+		return nil
+	}
 	return f.receivers
 }
 
@@ -225,8 +230,8 @@ func TestProofAcceptedAndBuilderTakesTheBlock(t *testing.T) {
 	env := gatedBank(t)
 	h.startSlot(42, env, 400*time.Millisecond)
 	assert.False(t, env.Bank.TPUAllowed(), "the builder's block")
-	require.Len(t, h.shreds.get(), 1)
-	assert.Equal(t, int(port)+2, h.shreds.get()[0].Port)
+	require.Len(t, h.shreds.get(42), 1)
+	assert.Equal(t, int(port)+2, h.shreds.get(42)[0].Port)
 
 	ls := s.next(t, time.Second, isLeaderState).GetLeaderState()
 	assert.Equal(t, uint64(42), ls.GetSlot())
@@ -335,7 +340,7 @@ func TestLiveWithoutConfigIsNotActive(t *testing.T) {
 			env := gatedBank(t)
 			h.startSlot(42, env, 400*time.Millisecond)
 			assert.True(t, env.Bank.TPUAllowed(), "a local block")
-			assert.Empty(t, h.shreds.get())
+			assert.Empty(t, h.shreds.get(42))
 			assert.Equal(t, localTPU, h.gossip.last())
 		})
 	}
@@ -459,7 +464,7 @@ func TestHandBackRetiresBatchesNotStarted(t *testing.T) {
 	require.Eventually(t, func() bool { return h.c.active.Load() == nil }, 2*time.Second, time.Millisecond)
 	time.Sleep(20 * time.Millisecond)
 	assert.False(t, env.Bank.TPUAllowed(), "a batch still executes")
-	assert.Empty(t, h.shreds.get())
+	assert.Empty(t, h.shreds.get(42))
 
 	release()
 	r := s.result(t, 1, 2*time.Second)
@@ -521,7 +526,7 @@ func TestIdentitySwitchMidSlotHandsBack(t *testing.T) {
 	_, err = h.identity.Swap(key)
 	require.NoError(t, err)
 	assert.Eventually(t, env.Bank.TPUAllowed, time.Second, time.Millisecond, "the validator builds the rest")
-	assert.Empty(t, h.shreds.get())
+	assert.Empty(t, h.shreds.get(42))
 	builder.nextStream(t, 2*time.Second)
 }
 
@@ -591,7 +596,7 @@ func TestSlotStartedForALostBuilderIsHandedBack(t *testing.T) {
 	env := gatedBank(t)
 	h.startSlot(42, env, 5*time.Second)
 	assert.Eventually(t, env.Bank.TPUAllowed, time.Second, time.Millisecond)
-	assert.Eventually(t, func() bool { return len(h.shreds.get()) == 0 }, time.Second, time.Millisecond)
+	assert.Eventually(t, func() bool { return len(h.shreds.get(42)) == 0 }, time.Second, time.Millisecond)
 	assert.False(t, h.c.HoldSlot(42))
 }
 
@@ -610,4 +615,138 @@ func TestLosingTheBuilderRetiresWaitingBatches(t *testing.T) {
 	s.heartbeat(true)
 	require.Eventually(t, func() bool { return h.c.active.Load() == nil }, 200*time.Millisecond, time.Millisecond)
 	s.noResult(t, 1, waitLimit+200*time.Millisecond)
+}
+
+// Only the tip crank may load the tip payment program in a builder's block,
+// and a builder sends no votes.
+func TestTipAndVoteBatchesAreAnsweredAndNeverRun(t *testing.T) {
+	builder := newMockBuilder(t)
+	tipProgram := newKeys(t, 1)[0].PublicKey()
+	h := startClient(t, builder, func(c *Client) { c.cfg.TipPaymentProgram = tipProgram })
+	s := builder.nextStream(t, 3*time.Second)
+	h.waitActive(t)
+	env := gatedBank(t)
+	keys := funded(t, env, 3, 1_000_000_000)
+	h.startSlot(42, env, time.Second)
+
+	tip := signed(t, solana.MessageVersionLegacy, []solana.Instruction{solana.NewInstruction(tipProgram, nil, []byte{1})}, keys[0])
+	vote := signed(t, solana.MessageVersionLegacy, []solana.Instruction{solana.NewInstruction(solana.VoteProgramID, nil, []byte{1})}, keys[1])
+	s.sendBatches(
+		atomicBatch(1, 42, true, transfer(t, keys[0], 1_000_000), tip),
+		atomicBatch(2, 42, true, transfer(t, keys[1], 1_000_000), vote),
+		atomicBatch(3, 42, true, transfer(t, keys[2], 1_000_000)),
+	)
+	assert.Equal(t, transactionError(1, typespb.TransactionErrorReason_SANITIZE_FAILURE).String(), s.result(t, 1, 2*time.Second).GetNotCommitted().String())
+	assert.Equal(t, deserializationError(1, typespb.DeserializationErrorReason_VOTE_TRANSACTION_FAILURE).String(), s.result(t, 2, 2*time.Second).GetNotCommitted().String())
+	require.NotNil(t, s.result(t, 3, 2*time.Second).GetCommitted())
+	assert.Len(t, env.Bank.ForgedTransactions(), 1)
+}
+
+// A builder gets its slot's shreds from the first one, the header, which goes
+// out before the leader loop says the slot started. A local slot's last shreds
+// go out after the loop said it ends, and the builder gets none of them.
+func TestShredReceiversFollowTheActiveBuilder(t *testing.T) {
+	builder := newMockBuilder(t)
+	h := startClient(t, builder)
+	s := builder.nextStream(t, 3*time.Second)
+	gets := func(slot uint64) func() bool { return func() bool { return len(h.shreds.get(slot)) == 1 } }
+	getsNone := func(slot uint64) func() bool { return func() bool { return len(h.shreds.get(slot)) == 0 } }
+	require.Eventually(t, gets(42), 3*time.Second, time.Millisecond, "before its first slot starts")
+
+	// Lost between slots: the next slot's header is not for the builder.
+	setStandby(builder, s, true)
+	require.Eventually(t, getsNone(42), time.Second, time.Millisecond)
+
+	// Active again in a local slot: that slot's shreds stay here to the last
+	// one, and the next slot's go to the builder from the first.
+	h.startSlot(42, gatedBank(t), 5*time.Second)
+	setStandby(builder, s, false)
+	h.waitActive(t)
+	require.Eventually(t, gets(43), time.Second, time.Millisecond)
+	assert.Empty(t, h.shreds.get(42))
+	h.c.SlotEnding(42)
+	time.Sleep(20 * time.Millisecond)
+	assert.Empty(t, h.shreds.get(42), "the footer is still to come")
+	assert.Len(t, h.shreds.get(43), 1)
+}
+
+// idleClient is a client whose loop does not run, with a builder active, so
+// that a test orders the leader loop's hooks and the client's own steps.
+func idleClient() (*Client, *fakeShreds, *fakeJito, *activeBuilder) {
+	shreds, jito := &fakeShreds{}, newFakeJito()
+	c := NewClient(Config{Gossip: &fakeGossip{}, LocalTPU: localTPU, Shreds: shreds, Jito: jito})
+	b := &activeBuilder{conn: 1, shreds: []*net.UDPAddr{{IP: net.IPv4(127, 0, 0, 1), Port: 1}}}
+	c.active.Store(b)
+	return c, shreds, jito, b
+}
+
+// The client's loop may hand a slot back after the leader loop ended it and
+// started the next: neither the ended slot's bank nor the next slot's shreds
+// change.
+func TestLateHandBackLeavesTheNextSlotAlone(t *testing.T) {
+	c, shreds, jito, b := idleClient()
+	h := &clientHarness{c: c}
+	env, next := gatedBank(t), gatedBank(t)
+	h.startSlot(42, env, 5*time.Second)
+	st := c.hooks[0].started
+	c.SlotEnding(42)
+	c.active.Store(nil)
+	h.startSlot(43, next, 5*time.Second)
+	c.active.Store(b)
+	calls := len(jito.log())
+
+	c.handBack(st, true)
+	assert.False(t, env.Bank.TPUAllowed())
+	assert.Len(t, jito.log(), calls, "the ended bank does not open")
+	assert.Empty(t, shreds.get(43))
+}
+
+// The leader loop may abort a slot and open it again with another parent.
+func TestAbortedLocalSlotReopensForTheBuilder(t *testing.T) {
+	c, shreds, _, b := idleClient()
+	h := &clientHarness{c: c}
+	c.active.Store(nil)
+	h.startSlot(42, gatedBank(t), 5*time.Second)
+	c.SlotAborted(42, "test")
+	c.active.Store(b)
+	h.startSlot(42, gatedBank(t), 5*time.Second)
+	assert.Len(t, shreds.get(42), 1)
+}
+
+// A batch that comes back once its handed-back slot is over does not open the
+// dead bank.
+func TestLateBatchDoesNotReopenItsSlot(t *testing.T) {
+	for name, end := range map[string]func(*Client, blockprod.LeaderSlotInfo){
+		"ended":          func(c *Client, _ blockprod.LeaderSlotInfo) { c.SlotEnding(42) },
+		"drain deadline": func(_ *Client, info blockprod.LeaderSlotInfo) { time.Sleep(time.Until(info.DrainDeadline)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			entered, release, hold := gateWorkers(t)
+			builder := newMockBuilder(t)
+			h := startClient(t, builder, withBeforeExecute(hold))
+			s := builder.nextStream(t, 3*time.Second)
+			h.waitActive(t)
+			env := gatedBank(t)
+			keys := funded(t, env, 1, 1_000_000_000)
+			info := h.startSlot(42, env, 500*time.Millisecond)
+			s.sendBatches(atomicBatch(1, 42, true, transfer(t, keys[0], 1_000_000)))
+			<-entered
+			setStandby(builder, s, true)
+			require.Eventually(t, func() bool { return h.c.active.Load() == nil }, 200*time.Millisecond, time.Millisecond)
+
+			end(h.c, info)
+			release()
+			assert.Equal(t, typespb.SchedulingError_POH_TIMEOUT, schedulingErr(t, s.result(t, 1, time.Second)))
+			time.Sleep(20 * time.Millisecond)
+			assert.False(t, env.Bank.TPUAllowed())
+			assert.NotContains(t, h.jito.log(), "open:42")
+		})
+	}
+}
+
+func TestBlockOwnedEndsWithTheSlot(t *testing.T) {
+	h, _, _, _ := builderSlot(t, 0)
+	require.Eventually(t, func() bool { return value(metrics.blockOwned) == 1 }, time.Second, time.Millisecond)
+	h.c.SlotEnding(42)
+	assert.Eventually(t, func() bool { return value(metrics.blockOwned) == 0 }, time.Second, time.Millisecond)
 }

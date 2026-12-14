@@ -30,15 +30,21 @@ func TestTurbineBroadcasterSendsToExtraReceiversWhileSet(t *testing.T) {
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, len(packets), 2)
 
-	b.SetExtraReceivers([]*net.UDPAddr{extra.LocalAddr().(*net.UDPAddr)})
+	receivers := []*net.UDPAddr{extra.LocalAddr().(*net.UDPAddr)}
+	b.SetExtraReceivers(receivers, 90)
 	require.NoError(t, b.Broadcast(packets[:1]))
 	assert.Equal(t, packets[0], readPacket(t, root))
 	assert.Equal(t, packets[0], readPacket(t, extra))
 
-	b.SetExtraReceivers(nil)
-	require.NoError(t, b.Broadcast(packets[1:2]))
-	assert.Equal(t, packets[1], readPacket(t, root))
-	require.NoError(t, extra.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
-	_, _, err = extra.ReadFromUDP(make([]byte, packetDataSize))
-	assert.Error(t, err, "cleared receivers get nothing")
+	for name, set := range map[string]func(){
+		"cleared":      func() { b.SetExtraReceivers(nil, 0) },
+		"a later slot": func() { b.SetExtraReceivers(receivers, 91) },
+	} {
+		set()
+		require.NoError(t, b.Broadcast(packets[1:2]))
+		assert.Equal(t, packets[1], readPacket(t, root))
+		require.NoError(t, extra.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
+		_, _, err = extra.ReadFromUDP(make([]byte, packetDataSize))
+		assert.Error(t, err, "%s: the receivers get nothing", name)
+	}
 }

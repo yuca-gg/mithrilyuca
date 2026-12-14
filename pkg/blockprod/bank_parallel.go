@@ -2,6 +2,7 @@ package blockprod
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/costmodel"
@@ -40,6 +41,15 @@ func (b *WorkingBank) PrepareBundle(txs []*solana.Transaction, revertProtected b
 		p.candidates[idx] = c
 	}
 	return p, BundleResult{Result: ForgeAccepted, Index: -1}
+}
+
+// Loads is the first transaction that loads key, through a lookup table or
+// not, or -1 if none does or key is zero.
+func (p *PreparedBundle) Loads(key solana.PublicKey) int {
+	if key.IsZero() {
+		return -1
+	}
+	return slices.IndexFunc(p.candidates, func(c forgeCandidate) bool { return c.execTx.Message.AccountKeys.Contains(key) })
 }
 
 // Accounts calls fn once for each account the bundle loads, with whether any

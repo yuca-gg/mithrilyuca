@@ -11,6 +11,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/jito"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/yuca"
+	solana "github.com/gagliardetto/solana-go"
 	"github.com/spf13/pflag"
 )
 
@@ -75,21 +76,22 @@ func loadYucaSettings(get optionGetters) (yucaSettings, error) {
 // waits for it to finish. The client must be given to the leader loop as its
 // hooks with GateTPU set, and to the admin RPC. Without Jito the builder
 // never builds: no Block Engine reports the block builder its tip crank
-// names.
+// names, and tipPaymentProgram is the zero key.
 func startYuca(ctx context.Context, s yucaSettings, holder *identity.Holder, gossipClient harmonic.TPUAdvertiser,
 	localTPU gossip.TPUSockets, shreds yuca.ShredReceivers, txV1Enabled func() bool,
-	jitoService *jito.Service, bundles <-chan *bundlepb.BundleUuid,
+	jitoService *jito.Service, tipPaymentProgram solana.PublicKey, bundles <-chan *bundlepb.BundleUuid,
 ) (*yuca.Client, func()) {
 	cfg := yuca.Config{
-		Builders:      s.builders,
-		Identity:      holder,
-		TxV1Enabled:   txV1Enabled,
-		Workers:       s.workers,
-		Gossip:        gossipClient,
-		LocalTPU:      localTPU,
-		Shreds:        shreds,
-		Bundles:       bundles,
-		BundleStreams: s.bundleStreams,
+		Builders:          s.builders,
+		Identity:          holder,
+		TxV1Enabled:       txV1Enabled,
+		TipPaymentProgram: tipPaymentProgram,
+		Workers:           s.workers,
+		Gossip:            gossipClient,
+		LocalTPU:          localTPU,
+		Shreds:            shreds,
+		Bundles:           bundles,
+		BundleStreams:     s.bundleStreams,
 	}
 	if jitoService != nil {
 		// The Block Engine reports the fee info; the stage cranks and runs

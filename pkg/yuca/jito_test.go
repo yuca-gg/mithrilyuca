@@ -10,6 +10,7 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/blockprod"
 	"github.com/Overclock-Validator/mithril/pkg/harmonic"
+	typespb "github.com/Overclock-Validator/mithril/pkg/yuca/proto/types"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -118,22 +119,73 @@ func TestCrankLandsBeforeTheFirstBatch(t *testing.T) {
 	assert.Equal(t, 1, h.jito.count("crank:42"), "once per slot")
 }
 
-func TestFailedCrankHoldsTheBatches(t *testing.T) {
+// A failed crank gives the rest of the slot to this validator at once. The
+// builder stays active: every batch of the slot is answered, one for the next
+// slot waits for it, and the crank is tried again there.
+func TestFailedCrankHandsTheSlotBack(t *testing.T) {
 	builder := newMockBuilder(t)
 	h := startClient(t, builder)
 	s := builder.nextStream(t, 3*time.Second)
 	h.waitActive(t)
 	h.jito.setCrankErr(errors.New("no tip accounts"))
-	env := gatedBank(t)
-	keys := funded(t, env, 1, 1_000_000_000)
+	env, next := gatedBank(t), gatedBank(t)
+	keys := funded(t, env, 3, 1_000_000_000)
+	require.NoError(t, next.Fund(keys[0].PublicKey(), 1_000_000_000))
+	// Two batches wait for the slot, the first also good for the next one.
+	s.sendBatches(atomicBatch(1, 43, true, transfer(t, keys[0], 1_000_000)), atomicBatch(2, 42, true, transfer(t, keys[1], 1_000_000)))
+	s.noResult(t, 2, 50*time.Millisecond)
+
+	mark := len(h.jito.log())
 	h.startSlot(42, env, 5*time.Second)
-	s.sendBatches(atomicBatch(1, 42, true, transfer(t, keys[0], 1_000_000)))
-	s.noResult(t, 1, 100*time.Millisecond)
-	assert.Greater(t, h.jito.count("crank_failed:42"), 1, "retried")
+	require.Eventually(t, env.Bank.TPUAllowed, time.Second, time.Millisecond, "this validator builds the rest")
+	log, ok := h.jito.since(mark, "crank_failed:42", "release", "open:42")
+	assert.True(t, ok, "%v", log)
+	time.Sleep(20 * time.Millisecond)
+	assert.Nil(t, s.drainLeaderStates(t), "no leader state for a slot handed back")
+	assert.Equal(t, typespb.SchedulingError_OUTSIDE_LEADER_SLOT, schedulingErr(t, s.result(t, 2, time.Second)))
+	s.sendBatches(atomicBatch(3, 42, true, transfer(t, keys[2], 1_000_000)))
+	assert.Equal(t, typespb.SchedulingError_OUTSIDE_LEADER_SLOT, schedulingErr(t, s.result(t, 3, time.Second)))
+	s.noResult(t, 1, 20*time.Millisecond)
+	assert.Equal(t, 1, h.jito.count("crank_failed:42"), "not retried")
+	assert.Equal(t, 0, h.activeIndex(), "the builder stays active")
+	assert.False(t, h.c.HoldSlot(42))
+	assert.Zero(t, value(metrics.blockOwned))
+	assert.Empty(t, h.shreds.get(42))
 
 	h.jito.setCrankErr(nil)
+	mark = len(h.jito.log())
+	h.c.SlotEnding(42)
+	require.Eventually(t, func() bool { _, ok := h.jito.since(mark, "close:42", "own"); return ok }, time.Second, time.Millisecond)
+	h.startSlot(43, next, 5*time.Second)
 	assert.NotNil(t, s.result(t, 1, 2*time.Second).GetCommitted())
-	assert.Equal(t, 1, h.jito.count("crank:42"))
+	assert.False(t, next.Bank.TPUAllowed(), "the next slot is the builder's")
+}
+
+// The crank for a new block builder may fail mid-slot: the batch executing
+// finishes, the ones behind it are answered, and this validator builds on.
+func TestFailedCrankMidSlotHandsTheRestBack(t *testing.T) {
+	entered, release, hold := gateWorkers(t)
+	h, s, env, keys := builderSlot(t, 3, withBeforeExecute(hold))
+	s.sendBatches(atomicBatch(1, 42, true, transfer(t, keys[0], 1_000_000)))
+	<-entered
+	h.jito.setFee(&harmonic.FeeInfo{Pubkey: solana.PublicKey{8}, Commission: 6})
+	h.jito.setCrankErr(errors.New("no tip accounts"))
+	s.sendBatches(
+		atomicBatch(2, 42, true, transfer(t, keys[1], 1_000_000)),
+		atomicBatch(3, 43, true, transfer(t, keys[2], 1_000_000)),
+	)
+	s.noResult(t, 2, 50*time.Millisecond)
+	assert.False(t, env.Bank.TPUAllowed(), "a batch still executes")
+
+	release()
+	assert.NotNil(t, s.result(t, 1, time.Second).GetCommitted())
+	for _, seq := range []uint32{2, 3} {
+		assert.Equal(t, typespb.SchedulingError_OUTSIDE_LEADER_SLOT, schedulingErr(t, s.result(t, seq, time.Second)))
+	}
+	assert.Eventually(t, env.Bank.TPUAllowed, time.Second, time.Millisecond)
+	assert.Equal(t, 1, h.jito.count("crank_failed:42"))
+	assert.Equal(t, 0, h.activeIndex(), "the builder stays active")
+	assert.Zero(t, h.c.pending.Load())
 }
 
 func TestNewBlockBuilderCranksAgain(t *testing.T) {

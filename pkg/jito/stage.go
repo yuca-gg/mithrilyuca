@@ -357,7 +357,7 @@ func (s *Stage) forge(bank *blockprod.WorkingBank, b *bundle) string {
 			return "already_processed"
 		}
 	}
-	switch bank.ForgeBundle(blockprod.BundleInput{Transactions: b.txs}).Result {
+	switch bank.ForgeBundle(blockprod.BundleInput{Transactions: b.txs, Blocked: s.cfg.TipPaymentProgram}).Result {
 	case blockprod.ForgeAccepted:
 		return "executed"
 	case blockprod.ForgeDroppedCost:

@@ -357,3 +357,17 @@ func TestStageDeletesARetriedBundleTheBuilderTookTheBlockFrom(t *testing.T) {
 	assert.Zero(t, s.queuedTxs)
 	s.mu.Unlock()
 }
+
+// The intake sees only static keys; the bank refuses the tip payment program
+// when a lookup table loads it.
+func TestStageBlocksTheTipPaymentProgramInTheBank(t *testing.T) {
+	env := newEnv(t, costmodel.Limits{})
+	tipProgram := newAccount(t)
+	s := NewStage(StageConfig{})
+	require.Equal(t, []rejection{accepted}, add(s, wireBundle(t, pay(t, fundedKey(t, env), tipProgram, 1_000_000))))
+	s.cfg.TipPaymentProgram = tipProgram
+	s.Open(env.Bank)
+	run(s)
+	assert.Empty(t, env.Bank.ForgedTransactions())
+	assert.Zero(t, queued(s), "refused, not retried")
+}

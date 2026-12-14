@@ -14,6 +14,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/tpu/txfixture"
 	"github.com/Overclock-Validator/mithril/pkg/txverify"
 	typespb "github.com/Overclock-Validator/mithril/pkg/yuca/proto/types"
+	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -143,6 +144,87 @@ func TestParseBatches(t *testing.T) {
 	// v1 parses once it is on.
 	got = parseBatches(&typespb.MultipleAtomicTxnBatch{Batches: batches[7:8]}, &txverify.BatchVerifier{}, func() bool { return true }, 3, arrival)
 	assert.Nil(t, got[0].refused)
+}
+
+// signed is a wire transaction of instructions, signed by its fee payer from
+// and any other signer.
+func signed(t *testing.T, version solana.MessageVersion, instructions []solana.Instruction, from solana.PrivateKey, others ...solana.PrivateKey) []byte {
+	t.Helper()
+	tx, err := solana.NewTransaction(instructions, txfixture.TestBlockhash(), solana.TransactionPayer(from.PublicKey()))
+	require.NoError(t, err)
+	_, err = tx.Message.SetVersion(version)
+	require.NoError(t, err)
+	_, err = tx.Sign(func(key solana.PublicKey) *solana.PrivateKey {
+		for _, k := range append(others, from) {
+			if k.PublicKey() == key {
+				return &k
+			}
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	wire, err := tx.MarshalBinary()
+	require.NoError(t, err)
+	return wire
+}
+
+// newKeys returns n fresh keys.
+func newKeys(t *testing.T, n int) []solana.PrivateKey {
+	t.Helper()
+	keys := make([]solana.PrivateKey, n)
+	for i := range keys {
+		key, err := solana.NewRandomPrivateKey()
+		require.NoError(t, err)
+		keys[i] = key
+	}
+	return keys
+}
+
+func parseOne(packets []*typespb.Packet) *batch {
+	msg := &typespb.MultipleAtomicTxnBatch{Batches: []*typespb.AtomicTxnBatch{{SeqId: 1, Packets: packets}}}
+	return parseBatches(msg, &txverify.BatchVerifier{}, nil, 3, time.Now())[0]
+}
+
+// A simple vote is Agave's: a legacy transaction of one vote instruction with
+// one or two signatures. Any other use of the vote program is let in.
+func TestParseBatchesRefusesSimpleVotes(t *testing.T) {
+	keys := newKeys(t, 4)
+	from, second, third, account := keys[0], keys[1], keys[2], keys[3].PublicKey()
+	vote := func(signers ...solana.PrivateKey) solana.Instruction {
+		metas := solana.AccountMetaSlice{solana.NewAccountMeta(account, true, false)}
+		for _, s := range signers {
+			metas = append(metas, solana.NewAccountMeta(s.PublicKey(), false, true))
+		}
+		return solana.NewInstruction(solana.VoteProgramID, metas, []byte{1, 2, 3})
+	}
+	legacy := solana.MessageVersionLegacy
+	one := []solana.Instruction{vote(from)}
+	plain := txfixture.MustSignedTransferWire(1)
+	for name, tc := range map[string]struct {
+		packets []*typespb.Packet
+		// index is the refused transaction's, or -1.
+		index int
+	}{
+		"one signature":    {[]*typespb.Packet{packet(signed(t, legacy, one, from), false)}, 0},
+		"two signatures":   {[]*typespb.Packet{packet(signed(t, legacy, []solana.Instruction{vote(from, second)}, from, second), false)}, 0},
+		"last of a batch":  {[]*typespb.Packet{packet(plain, true), packet(signed(t, legacy, one, from), true)}, 1},
+		"three signatures": {[]*typespb.Packet{packet(signed(t, legacy, []solana.Instruction{vote(from, second, third)}, from, second, third), false)}, -1},
+		"two instructions": {[]*typespb.Packet{packet(signed(t, legacy, []solana.Instruction{vote(from), vote(from)}, from), false)}, -1},
+		"v0":               {[]*typespb.Packet{packet(signed(t, solana.MessageVersionV0, one, from), false)}, -1},
+		"not a vote":       {[]*typespb.Packet{packet(plain, false)}, -1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := parseOne(tc.packets)
+			if tc.index < 0 {
+				assert.Nil(t, b.refused)
+				assert.Len(t, b.txs, len(tc.packets))
+				return
+			}
+			want := deserializationError(uint32(tc.index), typespb.DeserializationErrorReason_VOTE_TRANSACTION_FAILURE)
+			assert.Equal(t, want.String(), b.refused.String())
+			assert.Nil(t, b.txs)
+		})
+	}
 }
 
 func TestBundleFailureReasons(t *testing.T) {

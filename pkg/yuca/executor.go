@@ -1,6 +1,7 @@
 package yuca
 
 import (
+	"net"
 	"sync/atomic"
 	"time"
 
@@ -55,11 +56,8 @@ type slotState struct {
 	maxParallel int
 	tpuOnDrain  bool
 	// cranked is the block builder the slot's tip crank landed with; no
-	// batch starts before it does. crankAt is when a failed crank is tried
-	// again.
-	cranked     *harmonic.FeeInfo
-	crankAt     time.Time
-	crankFailed bool
+	// batch starts before it does.
+	cranked *harmonic.FeeInfo
 	// outstanding counts admitted batches that have not finished; the leader
 	// loop reads it.
 	outstanding atomic.Int64
@@ -123,12 +121,21 @@ func (c *Client) SlotStarted(info blockprod.LeaderSlotInfo) {
 		drainDeadline: info.DrainDeadline,
 	}
 	b := c.active.Load()
-	if b == nil || info.End.IsZero() {
-		c.openLocal(info.Slot, info.Bank)
-		c.cfg.Shreds.SetExtraReceivers(nil)
+	local := b == nil || info.End.IsZero()
+	c.ownMu.Lock()
+	c.open = st
+	if local {
+		c.builderFrom = st.slot + 1
+	} else {
+		// An aborted slot may open again.
+		c.builderFrom = min(c.builderFrom, st.slot)
+	}
+	c.ownMu.Unlock()
+	c.setReceivers()
+	if local {
+		c.openLocal(st)
 	} else {
 		st.owner = b.conn
-		c.cfg.Shreds.SetExtraReceivers(b.shreds)
 		c.holding.Store(st)
 		c.ownBlock()
 	}
@@ -147,31 +154,59 @@ func (c *Client) SlotAborted(slot uint64, reason string) {
 	c.post(hookMessage{ended: slot, reason: reason})
 }
 
-// openLocal opens bank to this validator's own work: the TPU, and the Block
-// Engine bundles, the ones kept while the builder owned the block first.
-func (c *Client) openLocal(slot uint64, bank *blockprod.WorkingBank) {
-	bank.AllowTPU()
+// setReceivers points the leader shreds at the active builder. It reads what
+// is current under ownMu, so the last of two concurrent calls is right. The
+// slot bound keeps a local slot's shreds here while the next slot's header,
+// which goes out before SlotStarted, reaches the builder: a local slot's last
+// shreds go out after SlotEnding, too late to set the receivers then.
+func (c *Client) setReceivers() {
+	c.ownMu.Lock()
+	defer c.ownMu.Unlock()
+	var receivers []*net.UDPAddr
+	if b := c.active.Load(); b != nil {
+		receivers = b.shreds
+	}
+	c.cfg.Shreds.SetExtraReceivers(receivers, c.builderFrom)
+}
+
+// keepSlot makes the rest of st this validator's own, unless the leader loop
+// ended it.
+func (c *Client) keepSlot(st *slotState) {
+	c.ownMu.Lock()
+	if c.open == st {
+		c.builderFrom = st.slot + 1
+	}
+	c.ownMu.Unlock()
+	c.setReceivers()
+}
+
+// openLocal opens st's bank to this validator's own work, unless the leader
+// loop ended it: the TPU, and the Block Engine bundles, the ones kept while
+// the builder owned the block first.
+func (c *Client) openLocal(st *slotState) {
+	c.ownMu.Lock()
+	defer c.ownMu.Unlock()
+	if c.open != st {
+		return
+	}
+	st.bank.AllowTPU()
 	if c.cfg.Jito == nil {
 		return
 	}
-	c.ownMu.Lock()
-	defer c.ownMu.Unlock()
-	c.localSlot, c.local = slot, true
 	c.cfg.Jito.Release()
-	c.cfg.Jito.Open(bank)
+	c.cfg.Jito.Open(st.bank)
 }
 
 // closeLocal ends slot for the bundle stage.
 func (c *Client) closeLocal(slot uint64) {
-	if c.cfg.Jito == nil {
-		return
-	}
 	c.ownMu.Lock()
 	defer c.ownMu.Unlock()
-	if c.local && c.localSlot == slot {
-		c.local = false
+	if c.open != nil && c.open.slot == slot {
+		c.open = nil
 	}
-	c.cfg.Jito.Close(slot)
+	if c.cfg.Jito != nil {
+		c.cfg.Jito.Close(slot)
+	}
 }
 
 // ownBlock gives the block to the builder: the Block Engine bundles pending
@@ -182,7 +217,6 @@ func (c *Client) ownBlock() {
 	}
 	c.ownMu.Lock()
 	defer c.ownMu.Unlock()
-	c.local = false
 	c.cfg.Jito.Own()
 }
 
@@ -195,7 +229,7 @@ func (c *Client) takeBlock() {
 	}
 	c.ownMu.Lock()
 	defer c.ownMu.Unlock()
-	if !c.local {
+	if c.open == nil || c.open.slot >= c.builderFrom {
 		c.cfg.Jito.Own()
 	}
 }
@@ -267,16 +301,16 @@ func (c *Client) startSlot(st *slotState) {
 	if a := c.active.Load(); st.owner != 0 && (a == nil || a.conn != st.owner) {
 		// The builder stopped being active between the leader loop reading
 		// it and now; its loss handed back only the slots this loop knew of.
-		c.handBack(st)
+		c.handBack(st, true)
 	}
+	// A builder slot's crank lands at once, batches or not.
+	c.dispatch(st)
 	waiting := c.waiting
 	c.waiting = nil
 	for _, b := range waiting {
 		c.bufferedTxs -= len(b.txs)
 		c.handleBatch(b)
 	}
-	// A builder slot's crank lands at once, batches or not.
-	c.dispatch(st)
 }
 
 // finishSlot ends st: its queued batches are answered OUTSIDE_LEADER_SLOT,
@@ -285,6 +319,7 @@ func (c *Client) finishSlot(st *slotState, reason string) {
 	c.expireDrain(st)
 	c.closeSlot(st, typespb.SchedulingError_OUTSIDE_LEADER_SLOT)
 	st.done = true
+	setGauge(metrics.blockOwned, false)
 	if reason != "" {
 		mlog.Log.Infof("Yuca slot %d aborted: %s", st.slot, reason)
 	}
@@ -306,38 +341,40 @@ func (c *Client) closeSlot(st *slotState, reason typespb.SchedulingError) {
 	st.nodes = nil
 }
 
-// handBack gives the slot back to this validator after its builder stopped
-// being active: the batches not started are dropped unanswered, the builder
-// knows its session ended, and the ones executing finish and are answered.
-// The TPU opens once none are executing, if the slot has not ended.
-func (c *Client) handBack(st *slotState) {
+// handBack gives the slot back to this validator. lost: its builder stopped
+// being active, and the batches not started are dropped unanswered, as the
+// builder knows its session ended; otherwise they are answered. The ones
+// executing finish and are answered. The TPU opens once none are executing,
+// if the slot has not ended.
+func (c *Client) handBack(st *slotState, lost bool) {
 	if st == nil || st.done || st.owner == 0 || st.handedBack {
 		return
 	}
 	st.handedBack = true
-	c.cfg.Shreds.SetExtraReceivers(nil)
+	c.keepSlot(st)
 	setGauge(metrics.blockOwned, false)
 	wasStopped := st.stopped
-	st.stopped = true
-	c.endHold(st)
-	st.sched.close()
-	for _, n := range st.nodes {
-		if !n.done && !n.running {
-			metrics.batchRx.WithLabelValues("retired").Inc()
-			st.retired++
-			c.finishBundle(n)
+	if lost {
+		for _, n := range st.nodes {
+			if !n.done && !n.running {
+				metrics.batchRx.WithLabelValues("retired").Inc()
+				st.retired++
+				c.finishBundle(n)
+			}
 		}
 	}
-	st.nodes = nil
+	c.closeSlot(st, typespb.SchedulingError_OUTSIDE_LEADER_SLOT)
 	if wasStopped || !c.now().Before(st.end) {
 		return
 	}
-	mlog.Log.Infof("Yuca slot %d: builder lost, this validator builds the rest", st.slot)
+	if lost {
+		mlog.Log.Infof("Yuca slot %d: builder lost, this validator builds the rest", st.slot)
+	}
 	if st.running > 0 {
 		st.tpuOnDrain = true
 		return
 	}
-	c.openLocal(st.slot, st.bank)
+	c.openLocal(st)
 }
 
 // handleBatch answers a batch the builder sent, or admits it to its slot.
@@ -436,6 +473,12 @@ func (c *Client) admit(st *slotState, b *batch) {
 		c.answer(b, notCommittedResult(b.seqID, bundleFailure(result)))
 		return
 	}
+	if i := prepared.Loads(c.cfg.TipPaymentProgram); i >= 0 {
+		metrics.batchRx.WithLabelValues("refused").Inc()
+		st.refused++
+		c.answer(b, notCommittedResult(b.seqID, transactionError(uint32(i), typespb.TransactionErrorReason_SANITIZE_FAILURE)))
+		return
+	}
 	metrics.batchRx.WithLabelValues("published").Inc()
 	metrics.txnPublished.Add(float64(len(b.txs)))
 	st.nextSeq++
@@ -473,7 +516,9 @@ func (c *Client) dispatch(st *slotState) {
 // crankReady lands the tip crank of a builder slot and reports whether
 // batches may start. The crank lands before the first batch, against the
 // block builder the Block Engine reports; when that changes mid-slot, no
-// batch starts until the ones executing finish and the crank lands again.
+// batch starts until the ones executing finish and the crank lands again. A
+// crank that fails hands the slot back: nothing in the bank changes before
+// the next slot that would make a retry land.
 func (c *Client) crankReady(st *slotState) bool {
 	if st.owner == 0 || st.handedBack || c.cfg.Jito == nil {
 		return true
@@ -484,15 +529,12 @@ func (c *Client) crankReady(st *slotState) bool {
 		return false
 	case st.cranked != nil && *st.cranked == fee:
 		return true
-	case st.running > 0 || c.now().Before(st.crankAt):
+	case st.running > 0:
 		return false
 	}
 	if err := c.cfg.Jito.Crank(st.bank); err != nil {
-		st.crankAt = c.now().Add(tick)
-		if !st.crankFailed {
-			st.crankFailed = true
-			mlog.Log.Warnf("Yuca slot %d: tip crank failed, no batch starts until it lands: %v", st.slot, err)
-		}
+		mlog.Log.Warnf("Yuca slot %d: tip crank failed, the slot goes back to this validator: %v", st.slot, err)
+		c.handBack(st, false)
 		return false
 	}
 	st.cranked = &fee
@@ -546,7 +588,9 @@ func (c *Client) complete(n *bundleNode) {
 	}
 	if st.running == 0 && st.tpuOnDrain {
 		st.tpuOnDrain = false
-		c.openLocal(st.slot, st.bank)
+		if !st.done && !expired {
+			c.openLocal(st)
+		}
 	}
 	c.dispatch(st)
 	c.reportFinished(st)

@@ -37,12 +37,17 @@ type TurbineBroadcaster struct {
 	receivers  []*net.UDPAddr
 	// extraReceivers are set at run time, such as a block builder's while it
 	// builds this node's blocks.
-	extraReceivers atomic.Pointer[[]*net.UDPAddr]
+	extraReceivers atomic.Pointer[extraReceivers]
 
 	cacheSlot  uint64
 	cacheSelf  solana.PublicKey
 	cacheValid bool
 	cacheNodes *ClusterNodes
+}
+
+type extraReceivers struct {
+	addrs    []*net.UDPAddr
+	fromSlot uint64
 }
 
 type TurbineBroadcasterConfig struct {
@@ -138,8 +143,8 @@ func (b *TurbineBroadcaster) broadcastPacket(packet []byte) error {
 	for _, receiver := range b.receivers {
 		_ = b.sendTo(packet, receiver)
 	}
-	if extra := b.extraReceivers.Load(); extra != nil {
-		for _, receiver := range *extra {
+	if extra := b.extraReceivers.Load(); extra != nil && shredID.Slot >= extra.fromSlot {
+		for _, receiver := range extra.addrs {
 			_ = b.sendTo(packet, receiver)
 		}
 	}
@@ -147,9 +152,10 @@ func (b *TurbineBroadcaster) broadcastPacket(packet []byte) error {
 }
 
 // SetExtraReceivers replaces the receivers that get a copy of every shred
-// this node broadcasts besides the configured ShredReceivers. Nil clears them.
-func (b *TurbineBroadcaster) SetExtraReceivers(receivers []*net.UDPAddr) {
-	b.extraReceivers.Store(&receivers)
+// this node broadcasts for fromSlot and later slots, besides the configured
+// ShredReceivers. Nil clears them.
+func (b *TurbineBroadcaster) SetExtraReceivers(receivers []*net.UDPAddr, fromSlot uint64) {
+	b.extraReceivers.Store(&extraReceivers{addrs: receivers, fromSlot: fromSlot})
 }
 
 // broadcastDestinations selects turbine broadcast peers: weighted root plus
