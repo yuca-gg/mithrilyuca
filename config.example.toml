@@ -511,10 +511,15 @@ name = "mithril"
     # Development only: false disables TLS certificate verification.
     tls_cert_verify = true
 
-    # Tip programs, required when enabled. Jito's mainnet programs:
+    # Tip programs, required when enabled, the running cluster's: with another
+    # cluster's every tip crank fails. Jito's mainnet programs:
     #   tip_payment_program          = "T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt"
     #   tip_distribution_program     = "4R3gSG8BpU4t19KYj8CfnbtRpnT8gtk4dvTHxVRwc2r7"
     #   merkle_root_upload_authority = "8F4jGUmxF36vQ6yabnsxX6AQVXdKBhs8kGSUuRKSg8Xt"
+    # and testnet's, with block_engine_url = "https://testnet.block-engine.jito.wtf":
+    #   tip_payment_program          = "GJHtFqM9agxPmkeKjHny6qiRKrXZALvvFGiKf11QE7hy"
+    #   tip_distribution_program     = "DzvGET57TAgEDxvm3ERUM4GNcsAJdqjDLCne9sdfY4wf"
+    #   merkle_root_upload_authority = "7T4inmPmtNBX3MhLwJ9hFsSMnGJYYkKioVABSNTWVRuS"
     tip_payment_program = ""
     tip_distribution_program = ""
     merkle_root_upload_authority = ""

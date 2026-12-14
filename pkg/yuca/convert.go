@@ -49,7 +49,7 @@ type batch struct {
 // BAM receive path does: an empty batch, one over five packets, one mixing
 // revert_on_error or not revert-protected with several packets, and one with
 // a packet that does not parse or verify are refused with a deserialization
-// error. Signatures are verified together.
+// error, as is one with a simple vote. Signatures are verified together.
 func parseBatches(msg *typespb.MultipleAtomicTxnBatch, verifier *txverify.BatchVerifier, txV1Enabled sigverify.TxV1Enabled, conn uint64, arrival time.Time) []*batch {
 	out := make([]*batch, 0, len(msg.GetBatches()))
 	var verify []*solana.Transaction
@@ -99,7 +99,23 @@ func parseBatches(msg *typespb.MultipleAtomicTxnBatch, verifier *txverify.BatchV
 			b.txs = nil
 		}
 	}
+	for _, b := range out {
+		for i, tx := range b.txs {
+			if isSimpleVote(tx) {
+				b.refused = deserializationError(uint32(i), typespb.DeserializationErrorReason_VOTE_TRANSACTION_FAILURE)
+				b.txs = nil
+				break
+			}
+		}
+	}
 	return out
+}
+
+// isSimpleVote is Agave's test for a vote: a legacy transaction of one or two
+// signatures whose only instruction is the vote program's.
+func isSimpleVote(tx *solana.Transaction) bool {
+	return tx.Message.GetVersion() == solana.MessageVersionLegacy && len(tx.Signatures) <= 2 &&
+		len(tx.Message.Instructions) == 1 && tx.IsVote()
 }
 
 func notCommittedResult(seqID uint32, reason *typespb.NotCommitted) *typespb.AtomicTxnBatchResult {

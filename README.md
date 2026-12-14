@@ -1,5 +1,7 @@
 # Mithril
 
+> **This is MithrilYuca**, Mithril with a client of the Yuca block builder. Build and run it as [docs/yuca.md](docs/yuca.md#first-run) says; the rest of this README is upstream's.
+
 > **Unaudited software. Use at your own risk.** Mithril has not been through a security audit for at least a year and is provided "as is" under its open-source license. See the [disclaimer](docs/DISCLAIMER.md) before running it.
 
 Mithril is a Solana validator client (Alpenglow), and Solana full node client (Alpenglow & pre-Alpenglow) written in Golang. 

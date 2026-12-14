@@ -94,8 +94,8 @@ func TestTwoBuildersStandbySwitchBothActiveAndDeath(t *testing.T) {
 	env := gatedBank(t)
 	h.startSlot(42, env, 5*time.Second)
 	assert.False(t, env.Bank.TPUAllowed())
-	require.Len(t, h.shreds.get(), 1)
-	assert.Equal(t, int(secondary.config.GetTpuSock().GetPort())+2, h.shreds.get()[0].Port)
+	require.Len(t, h.shreds.get(42), 1)
+	assert.Equal(t, int(secondary.config.GetTpuSock().GetPort())+2, h.shreds.get(42)[0].Port)
 	assert.Equal(t, uint64(42), ss.next(t, time.Second, isLeaderState).GetLeaderState().GetSlot())
 	h.c.SlotEnding(42)
 	log, _ := h.jito.since(mark)
@@ -154,7 +154,7 @@ func TestSwitchMidSlotHandsTheSlotBack(t *testing.T) {
 	h.waitIndex(t, 1)
 	time.Sleep(20 * time.Millisecond)
 	assert.False(t, env.Bank.TPUAllowed(), "a batch still executes")
-	assert.Empty(t, h.shreds.get())
+	assert.Empty(t, h.shreds.get(42))
 
 	// The slot under way is not the secondary's.
 	ss.sendBatches(atomicBatch(10, 42, true, transfer(t, keys[3], 1_000_000)))

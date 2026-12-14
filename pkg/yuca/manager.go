@@ -17,6 +17,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/tpu/sigverify"
 	apipb "github.com/Overclock-Validator/mithril/pkg/yuca/proto/api"
 	typespb "github.com/Overclock-Validator/mithril/pkg/yuca/proto/types"
+	"github.com/gagliardetto/solana-go"
 )
 
 const (
@@ -51,9 +52,9 @@ type Jito interface {
 }
 
 // ShredReceivers takes the addresses that get a copy of every leader shred
-// besides Turbine's.
+// of fromSlot and later besides Turbine's.
 type ShredReceivers interface {
-	SetExtraReceivers([]*net.UDPAddr)
+	SetExtraReceivers(receivers []*net.UDPAddr, fromSlot uint64)
 }
 
 // Config wires a Client.
@@ -65,6 +66,9 @@ type Config struct {
 	// Identity signs the builder's auth challenges.
 	Identity    *identity.Holder
 	TxV1Enabled sigverify.TxV1Enabled
+	// TipPaymentProgram: a batch that loads it is refused, so only the tip
+	// crank moves the tips. The zero key refuses nothing.
+	TipPaymentProgram solana.PublicKey
 	// Workers execute batches that do not conflict in parallel. Zero means
 	// one.
 	Workers int
@@ -72,8 +76,8 @@ type Config struct {
 	// tpuGrace after none is, LocalTPU otherwise.
 	Gossip   harmonic.TPUAdvertiser
 	LocalTPU gossip.TPUSockets
-	// Shreds gets the active builder's shred receivers while it owns the
-	// slot.
+	// Shreds gets the active builder's shred receivers, from the first slot
+	// that can be the builder's.
 	Shreds ShredReceivers
 	// Jito, if set, is the Block Engine side. No builder is active until the
 	// Block Engine has reported a block builder, since the crank that lands
@@ -160,12 +164,13 @@ type Client struct {
 	beforeExecute func(seqID uint32)
 	// pending counts admitted batches of any slot that have not finished.
 	pending atomic.Int64
-	// ownMu orders the bundle stage's ownership calls between the leader
-	// loop's hooks and Run. local: this validator builds localSlot itself,
-	// which is open now.
-	ownMu     sync.Mutex
-	local     bool
-	localSlot uint64
+	// ownMu orders the bundle stage's ownership calls and the shred receivers
+	// between the leader loop's hooks and Run. open is the slot the leader
+	// loop has under way, or nil. builderFrom is the first slot whose shreds
+	// the active builder gets: past open if this validator builds that itself.
+	ownMu       sync.Mutex
+	open        *slotState
+	builderFrom uint64
 
 	// The rest belongs to Run's goroutine.
 	runCtx   context.Context
@@ -248,7 +253,7 @@ func (c *Client) Run(ctx context.Context) {
 		close(stop)
 		wg.Wait()
 		c.active.Store(nil)
-		c.cfg.Shreds.SetExtraReceivers(nil)
+		c.setReceivers()
 		if err := c.advert.SetRelayer(nil); err != nil {
 			mlog.Log.Warnf("Yuca: advertising the local TPU: %v", err)
 		}
@@ -474,7 +479,8 @@ func (c *Client) refreshActive() {
 			metrics.healthyChange.WithLabelValues("down").Inc()
 			setGauge(metrics.healthy, false)
 			metrics.shredReceivers.Set(0)
-			c.handBack(c.st)
+			c.setReceivers()
+			c.handBack(c.st, true)
 			c.retireWaiting()
 			if c.cfg.Jito != nil {
 				c.cfg.Jito.Release()
@@ -494,7 +500,7 @@ func (c *Client) refreshActive() {
 			// The block stays with the builders, but the slot under way was
 			// the one before's.
 			mlog.Log.Infof("Yuca: the %s builder no longer builds", builderNames[prev.index])
-			c.handBack(c.st)
+			c.handBack(c.st, true)
 			c.retireWaiting()
 		}
 		if c.lastActive >= 0 && c.lastActive != a.index {
@@ -504,9 +510,7 @@ func (c *Client) refreshActive() {
 		mlog.Log.Infof("Yuca: building with the %s builder %s, TPU %s, from the next leader slot", next.name(), next.builder.URL, next.conn.tpu.TPU)
 		c.takeBlock()
 	}
-	if st := c.st; st != nil && !st.done && !st.handedBack && st.owner == a.conn {
-		c.cfg.Shreds.SetExtraReceivers(a.shreds)
-	}
+	c.setReceivers()
 	c.updateGossip()
 }
 

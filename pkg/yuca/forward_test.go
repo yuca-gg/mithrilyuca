@@ -43,7 +43,7 @@ func value(c prometheus.Counter) float64 {
 	if err := c.Write(&m); err != nil {
 		panic(err)
 	}
-	return m.GetCounter().GetValue()
+	return m.GetCounter().GetValue() + m.GetGauge().GetValue()
 }
 
 func TestForwardedBundle(t *testing.T) {

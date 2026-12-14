@@ -2883,7 +2883,7 @@ postBootstrap:
 		if yucaConfig.enabled {
 			client, stopYuca := startYuca(ctx, yucaConfig, validatorIdentity, sharedGossip,
 				gossip.TPUSockets{QUIC: tpuAdvertise, ForwardsQUIC: tpuAdvertise}, broadcaster, tpuCfg.Pipeline.TxV1Enabled,
-				jitoService, bundleTee)
+				jitoService, jitoConfig.tips.TipPaymentProgram, bundleTee)
 			// The leader loop, which calls the hooks, stops first.
 			defer stopYuca()
 			leaderHooks = client

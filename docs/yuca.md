@@ -23,6 +23,82 @@ A builder builds only once the Jito Block Engine has reported a block builder (s
 [What it does](#what-it-does)), so the validator runs with `[jito]` as well. Without it the
 client connects to the builders but the validator builds every slot itself.
 
+## First run
+
+Not yet run against a live cluster, builder or Block Engine: start on testnet, in the steps
+below, each adding one thing to the one before.
+
+### Build
+
+On Ubuntu 24.04 with `build-essential` and Go 1.27.3 (steps 3 and 4 of the README's Getting
+Started; its step 1 clones stock Mithril, use this instead):
+
+```
+git clone https://github.com/yuca-gg/mithrilyuca.git
+cd mithrilyuca
+make build
+./mithril yuca --help
+```
+
+The default branch, `mithrilyuca`, is this flavor. If `mithril yuca` is an unknown command, the
+binary is stock Mithril, which may ignore `[yuca]` and `[jito]` without a word: unknown config
+keys are not reported.
+
+### 1. A verifying node
+
+```
+./mithril config init
+./mithril config set network.cluster testnet
+./mithril config set network.rpc '["https://api.testnet.solana.com"]'
+./mithril run
+```
+
+It votes on nothing, needs no keypair and executes what the cluster produces. Leave `[yuca]` and
+`[jito]` out: with `consensus.mode = "verifying"` either one stops the start. So this step tests
+the host, the sync and that this build follows the cluster, and none of the Yuca code.
+
+### 2. A validator without stake
+
+`./mithril config init --validator` lays out the keys validator mode needs. Use a new identity,
+never one another node is running. Then add the two sections, which `config init` and `setup` do
+not write and `mithril doctor` does not check:
+
+```toml
+[yuca]
+    enabled = true
+    builder = "<host:port of the testnet builder>"
+
+[jito]
+    enabled = true
+    block_engine_url = "https://testnet.block-engine.jito.wtf"
+    tip_payment_program = "GJHtFqM9agxPmkeKjHny6qiRKrXZALvvFGiKf11QE7hy"
+    tip_distribution_program = "DzvGET57TAgEDxvm3ERUM4GNcsAJdqjDLCne9sdfY4wf"
+    merkle_root_upload_authority = "7T4inmPmtNBX3MhLwJ9hFsSMnGJYYkKioVABSNTWVRuS"
+```
+
+Before starting it:
+
+- the builder's operator allows the identity and lets the host's IP in;
+- the Block Engine accepts the identity;
+- the path to the builder is private: the session is plaintext, and nothing proves to the
+  validator that it is the builder that answers.
+
+With no stake the node has no leader slots and does not vote. This step tests the sessions: the
+log lines and `get-yuca-config` of [Check that it works](#check-that-it-works), up to `active=0`,
+and the builder's TPU in gossip.
+
+### 3. A validator with stake
+
+Only leader slots exercise the rest: the builder's batches, the bundle stage, the tip crank and
+the shreds to the builder. The identity also pays for the tip crank: transaction fees, and once
+an epoch the rent of its tip distribution account. Keep SOL on it: when the crank fails the builder loses the slot.
+
+In the first leader slots look at `Yuca slot <slot>: committed=<n>`, above 0 when the builder
+sent something, and for a failed tip crank, not only at `state0=healthy`. Mithril itself skips
+its leader slots at an epoch's start and while partitioned epoch rewards are paid; those are not
+Yuca's. `mithril yuca disable --ledger <ledger>` gives every slot back to the validator without a
+restart.
+
 ## Configure
 
 Each key has a flag, `--yuca-<key>` and `--jito-<key>` with `_` as `-`; a flag wins over the
@@ -57,7 +133,8 @@ host is another builder.
 | `merkle_root_upload_authority` | | Required when enabled |
 | `commission_bps` | `0` | Commission on tips, 0 to 10000 |
 
-Jito's mainnet programs are in `config.example.toml`. `[jito]` also refuses `[harmonic]`, which
+Jito's mainnet and testnet programs are in `config.example.toml`; they differ, and with the other
+cluster's every tip crank fails. `[jito]` also refuses `[harmonic]`, which
 runs its own Block Engine session.
 
 ### Network
@@ -65,7 +142,7 @@ runs its own Block Engine session.
 | Direction | Protocol | Peer | What |
 |---|---|---|---|
 | out | TCP | each builder's `host:port` | The session: one connection per builder, kept at all times while enabled |
-| out | UDP | the active builder's shred receivers | This validator's leader shreds, besides what Turbine sends, while that builder owns the slot |
+| out | UDP | the active builder's shred receivers | The leader shreds of that builder's slots, besides what Turbine sends |
 | out | TCP | the Block Engine | The Jito session |
 
 The builder's side lets this validator's IP in on its `YucaApi` port. While a builder is active,
@@ -172,6 +249,10 @@ On the metrics endpoint (`[metrics] bind_addr`, `:9090` by default), with a buil
   conflict in parallel. The TPU stays closed; votes go in as always. Each batch gets one
   `AtomicTxnBatchResult` on the connection it came on. A batch for a slot that has passed is
   answered `OUTSIDE_LEADER_SLOT`; one for the next slot waits for it, up to 800 ms.
+- Refused whole, whatever the builder: a batch with a transaction that loads the
+  `tip_payment_program`, through an address lookup table or not (`SANITIZE_FAILURE`), so only the
+  tip crank moves the tips, and one with a simple vote (`VOTE_TRANSACTION_FAILURE`). The bundle
+  stage refuses Block Engine bundles that load the program too.
 - Any other slot is this validator's own: the TPU opens and the Block Engine's bundles run in it,
   in arrival order, after the tip crank.
 - With `[jito]`, the tip crank lands before the first batch of a builder slot and names the block
@@ -179,8 +260,8 @@ On the metrics endpoint (`[metrics] bind_addr`, `:9090` by default), with a buil
   its `ForwardBundles` streams, round robin over those with room, never blocking the Block
   Engine stream. Bundles pending when a builder takes the block are dropped; those that come while
   it owns the block are kept and run first when the block comes back to this validator.
-- While a builder is active, gossip advertises its TPU, and leader shreds of its slots also go to
-  its shred receivers.
+- While a builder is active, gossip advertises its TPU, and the leader shreds of its slots also go
+  to its shred receivers. A slot or a rest of one that this validator builds does not go there.
 
 ## When a builder is down or late
 
@@ -192,6 +273,11 @@ The validator always produces its block; the cases below differ in who fills it.
   validator's: its batches that have not started never run and are not answered, the ones
   executing finish and are answered, and the TPU opens once they are done
   (`Yuca slot <slot>: builder lost, this validator builds the rest`).
+- The tip crank fails, at the slot's start or when the Block Engine reports another block builder
+  mid-slot. The rest of the slot is this validator's, and the builder's batches for it are answered
+  `OUTSIDE_LEADER_SLOT`. The builder stays active, and the crank is tried again in its next slot
+  (`Yuca slot <slot>: tip crank failed, the slot goes back to this validator: <error>`). No Block
+  Engine bundle runs in the slot either until the crank lands.
 - The other builder replaces it. A builder that becomes active, after a loss or because the one
   before turned standby, builds from the next leader slot; the slot under way stays with this
   validator as above. Each change of the active builder from one to the other counts in
@@ -280,6 +366,7 @@ carry no `_total` suffix.
 | `silence` or `timeout` grow | The builder stopped answering on an open connection | Check the path to the builder; ask its operator |
 | `state0=healthy`, `standby0=true`, `active=none` | The builder is on standby | Its operator activates it |
 | `state0=healthy`, `standby0=false`, `active=none`; `no block builder from the Block Engine` | The Block Engine has not reported a block builder | Check `[jito]`, `Jito Block Engine` log lines and `jito_block_engine_connected` |
+| `tip crank failed` in the log in every leader slot; `jito_bundle_crank_attempted` grows with `creation_failed` or `insertion_failed` | The tip accounts cannot be set for this validator, so it builds the builder's slots | `tip payment program is not initialized`: the programs in `[jito]` are another cluster's. Otherwise check the identity's SOL, that the vote account is this identity's, and `commission_bps` |
 | `yucacl_both_active` grows | Both builders build at once | Tell the builders' operator; the primary builds meanwhile |
 | `yucacl_batch_rx{yucacl_batch_rx="late"}` grows | Batches arrive after their slot | Ask the builder's operator |
 | `result_dropped` `queue_full` and `result_dropped` disconnects | The builder is not reading its stream | The session reconnects by itself; ask the builder's operator |
@@ -296,9 +383,9 @@ upstream files are small and each has one job:
 | File | Patch |
 |---|---|
 | `pkg/blockprod/bank.go` | `WorkingBank.BlockCostRemaining`, for the leader state |
-| `pkg/blockprod/bank_bundle.go`, `bank_parallel.go` | `BundleResult` carries the failed transaction's error and, per committed transaction, CUs, loaded accounts data size, fee payer balance and success |
+| `pkg/blockprod/bank_bundle.go`, `bank_parallel.go` | `BundleResult` carries the failed transaction's error and, per committed transaction, CUs, loaded accounts data size, fee payer balance and success; `BundleInput.Blocked` and `PreparedBundle.Loads`, to refuse the tip payment program |
 | `pkg/blockprod/leader_hooks.go` | `LeaderSlotInfo.ParentBlockID` |
-| `pkg/turbine/turbine_broadcaster.go` | `SetExtraReceivers`: leader shreds also go to the builder's shred receivers |
+| `pkg/turbine/turbine_broadcaster.go` | `SetExtraReceivers`: leader shreds from a given slot on also go to the builder's shred receivers |
 | `pkg/harmonic/crank.go`, `crank_test.go` | With no strategy memo, the tip crank is jito-solana's: no memo instruction, a random read-only account on a block builder change |
 | `pkg/adminrpc/server.go`, `client.go` | Extra method handlers, and calls that return a result |
 | `pkg/config/config.go` | Defaults of `[yuca]` and `[jito]` |
@@ -306,6 +393,7 @@ upstream files are small and each has one job:
 | `cmd/mithril/node/admin_rpc.go` | Serve the Yuca calls |
 | `cmd/mithril/main.go` | The `yuca` command |
 | `config.example.toml` | The `[yuca]` and `[jito]` sections |
+| `README.md` | The pointer to this file |
 
 To rebase:
 
@@ -321,7 +409,7 @@ Conflicts land in the files above. When upstream changes them, check:
 - `blockprod`: `LeaderHooks`, `LeaderSlotInfo`, `DeadlineSlotHolder`, `PrepareBundle`,
   `ExecuteBundle`, `CommitBundle` and `AllowTPU` keep their meaning; the client is written
   against them. `TestBatchRoundTrip` in `pkg/yuca` checks the per-transaction results.
-- `turbine`: the extra receivers still get every leader shred
+- `turbine`: the extra receivers still get every leader shred from their first slot on
   (`pkg/turbine/extra_receivers_test.go`).
 - `harmonic`: `TipCrank`, `TPUAdvertisement`, the Block Engine auth and token code, which
   `pkg/jito` reuses, keep their behaviour.
