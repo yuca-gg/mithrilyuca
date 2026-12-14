@@ -1,7 +1,8 @@
 // Package adminrpc is Mithril's port of Agave's admin RPC: newline-delimited
 // JSON-RPC 2.0 on a Unix socket at <ledger>/admin.rpc, reachable only by the
 // node's own user. It is separate from the public Solana JSON-RPC server and
-// implements setIdentity and setIdentityFromBytes.
+// implements setIdentity and setIdentityFromBytes, and through Handlers the
+// Yuca client's getYucaConfig and setYucaConfig.
 package adminrpc
 
 import (
@@ -57,6 +58,12 @@ type IdentitySetter interface {
 	SetIdentity(key []byte, requireTower, requireVoteHistory bool) error
 }
 
+// Handler serves methods beyond set-identity. served is false for a method
+// it does not know.
+type Handler interface {
+	Handle(method string, params json.RawMessage) (result any, served bool, err error)
+}
+
 type request struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
@@ -78,6 +85,7 @@ type Server struct {
 	path     string
 	listener net.Listener
 	setter   IdentitySetter
+	handlers []Handler
 	wg       sync.WaitGroup
 
 	mu     sync.Mutex
@@ -87,7 +95,7 @@ type Server struct {
 
 // Listen creates the admin socket at path with mode 0600 and starts serving.
 // A stale socket left by a previous process is replaced; a live one is not.
-func Listen(path string, setter IdentitySetter) (*Server, error) {
+func Listen(path string, setter IdentitySetter, handlers ...Handler) (*Server, error) {
 	if setter == nil {
 		return nil, errors.New("admin RPC requires an identity setter")
 	}
@@ -113,7 +121,7 @@ func Listen(path string, setter IdentitySetter) (*Server, error) {
 		os.Remove(tmp)
 		return nil, fmt.Errorf("publish admin RPC socket %s: %w", path, err)
 	}
-	s := &Server{path: path, listener: listener, setter: setter, conns: make(map[net.Conn]struct{})}
+	s := &Server{path: path, listener: listener, setter: setter, handlers: handlers, conns: make(map[net.Conn]struct{})}
 	s.wg.Add(1)
 	go s.acceptLoop()
 	return s, nil
@@ -235,24 +243,39 @@ func (s *Server) handle(raw json.RawMessage) (response, bool) {
 	if err := json.Unmarshal(raw, &req); err != nil || req.JSONRPC != "2.0" || req.Method == "" {
 		return response{JSONRPC: "2.0", Error: &Error{Code: CodeInvalidRequest, Message: "Invalid request"}, ID: nullResult}, true
 	}
-	err := s.dispatch(req.Method, req.Params)
+	result, err := s.dispatch(req.Method, req.Params)
 	if len(req.ID) == 0 {
 		return response{}, false
 	}
 	resp := response{JSONRPC: "2.0", ID: req.ID}
+	if err == nil {
+		resp.Result = &nullResult
+		if result != nil {
+			var encoded json.RawMessage
+			encoded, err = json.Marshal(result)
+			resp.Result = &encoded
+		}
+	}
 	if err != nil {
 		var rpcErr *Error
 		if !errors.As(err, &rpcErr) {
 			rpcErr = &Error{Code: CodeInternalError, Message: err.Error()}
 		}
-		resp.Error = rpcErr
-	} else {
-		resp.Result = &nullResult
+		resp.Result, resp.Error = nil, rpcErr
 	}
 	return resp, true
 }
 
-func (s *Server) dispatch(method string, params json.RawMessage) error {
+func (s *Server) dispatch(method string, params json.RawMessage) (any, error) {
+	for _, h := range s.handlers {
+		if result, served, err := h.Handle(method, params); served {
+			return result, err
+		}
+	}
+	return nil, s.dispatchIdentity(method, params)
+}
+
+func (s *Server) dispatchIdentity(method string, params json.RawMessage) error {
 	switch method {
 	case "setIdentity":
 		var path string

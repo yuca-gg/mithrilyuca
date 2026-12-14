@@ -377,3 +377,45 @@ func TestExecutorRunsTheTipCrankFromTheSlotsBank(t *testing.T) {
 		assert.True(t, env.Bank.TPUAllowed())
 	})
 }
+
+// With no memo the crank is jito-solana's: the same change, no memo
+// instruction, and a random read-only account after the payer on the block
+// builder change, so two cranks built from one blockhash differ.
+func TestTipCrankWithoutMemoIsJitoSolanas(t *testing.T) {
+	key := newIdentity(t)
+	identity := key.PublicKey()
+	crank, state := majorCrank(t, key)
+	fee := FeeInfo{Pubkey: majorOldReceiver, Commission: 5}
+	withMemo, err := crank.Build(state, fee, "FBA")
+	require.NoError(t, err)
+	first, err := crank.Build(state, fee, "")
+	require.NoError(t, err)
+	second, err := crank.Build(state, fee, "")
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	require.Len(t, second, 1)
+	change := first[0]
+	requireWellFormed(t, change, identity)
+	require.Len(t, change.Message.Instructions, 2, "no memo")
+	assert.NotEqual(t, first[0].Signatures[0], second[0].Signatures[0])
+
+	memoChange := withMemo[0]
+	for i, ix := range change.Message.Instructions {
+		want := memoChange.Message.Instructions[i]
+		assert.Equal(t, []byte(want.Data), []byte(ix.Data), "instruction %d data", i)
+		wantKeys, gotKeys := instructionKeys(memoChange, want), instructionKeys(change, ix)
+		if i == 0 {
+			assert.Equal(t, wantKeys, gotKeys)
+			continue
+		}
+		require.Len(t, gotKeys, len(wantKeys)+1)
+		assert.Equal(t, wantKeys, gotKeys[:len(wantKeys)])
+		assert.Equal(t, identity, gotKeys[len(wantKeys)-1], "the payer is last before the extra account")
+		extra := gotKeys[len(wantKeys)]
+		writable, err := change.Message.IsWritable(extra)
+		require.NoError(t, err)
+		assert.False(t, writable)
+		signer := change.Message.IsSigner(extra)
+		assert.False(t, signer)
+	}
+}

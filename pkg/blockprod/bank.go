@@ -137,6 +137,13 @@ func (b *WorkingBank) CostTracker() *costmodel.CostTracker {
 	return b.costs
 }
 
+// BlockCostRemaining is the block cost still free in this bank.
+func (b *WorkingBank) BlockCostRemaining() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.costs.Limits().BlockCost - min(b.costs.BlockCost(), b.costs.Limits().BlockCost)
+}
+
 func (b *WorkingBank) EntryBuilder() *EntryBuilder {
 	return b.entries
 }

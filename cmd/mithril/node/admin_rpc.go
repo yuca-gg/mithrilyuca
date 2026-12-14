@@ -10,15 +10,17 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/identity"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
+	"github.com/Overclock-Validator/mithril/pkg/yuca"
 	"github.com/gagliardetto/solana-go"
 )
 
 // startAdminRPC serves set-identity on <ledger>/admin.rpc, where ledger is
 // the shredstore directory that also holds the vote history. stakesForSlot
 // is nil when no epoch stakes are available, which makes identity changes
-// fail. voteAccount is zero for a node that does not vote.
+// fail. voteAccount is zero for a node that does not vote. yucaClient, nil
+// when Yuca does not run, takes the Yuca calls.
 func startAdminRPC(ledger string, holder *identity.Holder, accountsDb *accountsdb.AccountsDb, voteAccount solana.PublicKey,
-	stakesForSlot func(slot uint64) map[solana.PublicKey]uint64,
+	stakesForSlot func(slot uint64) map[solana.PublicKey]uint64, yucaClient *yuca.Client,
 ) (*adminrpc.Server, error) {
 	service := &adminrpc.IdentityService{
 		Holder: holder,
@@ -42,7 +44,12 @@ func startAdminRPC(ledger string, holder *identity.Holder, accountsDb *accountsd
 	if err := os.MkdirAll(ledger, 0o755); err != nil {
 		return nil, fmt.Errorf("create ledger directory %s: %w", ledger, err)
 	}
-	return adminrpc.Listen(adminrpc.SocketPath(ledger), service)
+	var yucaHandler adminrpc.YucaHandler
+	if yucaClient != nil {
+		// A nil *yuca.Client in the interface would not read as nil.
+		yucaHandler.Service = yucaClient
+	}
+	return adminrpc.Listen(adminrpc.SocketPath(ledger), service, yucaHandler)
 }
 
 // voteAccountHasVotedAs mirrors Agave's should_require_vote_history_file on

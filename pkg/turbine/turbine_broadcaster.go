@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Overclock-Validator/mithril/pkg/gossip"
 	"github.com/gagliardetto/solana-go"
@@ -34,6 +35,9 @@ type TurbineBroadcaster struct {
 	useChaCha8 bool
 	dedupAddrs bool
 	receivers  []*net.UDPAddr
+	// extraReceivers are set at run time, such as a block builder's while it
+	// builds this node's blocks.
+	extraReceivers atomic.Pointer[[]*net.UDPAddr]
 
 	cacheSlot  uint64
 	cacheSelf  solana.PublicKey
@@ -134,7 +138,18 @@ func (b *TurbineBroadcaster) broadcastPacket(packet []byte) error {
 	for _, receiver := range b.receivers {
 		_ = b.sendTo(packet, receiver)
 	}
+	if extra := b.extraReceivers.Load(); extra != nil {
+		for _, receiver := range *extra {
+			_ = b.sendTo(packet, receiver)
+		}
+	}
 	return nil
+}
+
+// SetExtraReceivers replaces the receivers that get a copy of every shred
+// this node broadcasts besides the configured ShredReceivers. Nil clears them.
+func (b *TurbineBroadcaster) SetExtraReceivers(receivers []*net.UDPAddr) {
+	b.extraReceivers.Store(&receivers)
 }
 
 // broadcastDestinations selects turbine broadcast peers: weighted root plus
