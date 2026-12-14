@@ -37,7 +37,9 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/gossip"
+	bundlepb "github.com/Overclock-Validator/mithril/pkg/harmonic/proto/bundle"
 	"github.com/Overclock-Validator/mithril/pkg/identity"
+	"github.com/Overclock-Validator/mithril/pkg/jito"
 	"github.com/Overclock-Validator/mithril/pkg/lightbringer"
 	"github.com/Overclock-Validator/mithril/pkg/lthash"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
@@ -55,6 +57,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/tpu"
 	"github.com/Overclock-Validator/mithril/pkg/turbine"
 	"github.com/Overclock-Validator/mithril/pkg/version"
+	"github.com/Overclock-Validator/mithril/pkg/yuca"
 	solana "github.com/gagliardetto/solana-go"
 	solrpc "github.com/gagliardetto/solana-go/rpc"
 	"github.com/mr-tron/base58"
@@ -116,6 +119,8 @@ var (
 	validatorCompletionReserveMs     int
 	validatorMaxBufferedTransactions int
 	harmonicConfig                   harmonicSettings
+	yucaConfig                       yucaSettings
+	jitoConfig                       jitoSettings
 
 	// Mode thresholds
 	blockNearTipThreshold        int // Enter near-tip when gap <= this
@@ -585,6 +590,8 @@ func init() {
 
 	// [harmonic] section flags
 	registerHarmonicFlags(Run.Flags())
+	registerYucaFlags(Run.Flags())
+	registerJitoFlags(Run.Flags())
 
 	// [tuning] section flags
 	Run.Flags().Uint64Var(&paramArenaSizeMB, "param-arena-size-mb", 512, "Size in MB for serialized parameter arena (0 to disable)")
@@ -1143,6 +1150,24 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	}
 	if harmonicConfig.enabled && consensusMode != "validator" {
 		return fmt.Errorf("harmonic.enabled=true requires consensus.mode=validator")
+	}
+	if yucaConfig, err = loadYucaSettings(optionGetters{getString: getString, getInt64: getInt64, getBool: getBool}); err != nil {
+		return err
+	}
+	if yucaConfig.enabled && consensusMode != "validator" {
+		return fmt.Errorf("yuca.enabled=true requires consensus.mode=validator")
+	}
+	if yucaConfig.enabled && harmonicConfig.enabled {
+		return fmt.Errorf("yuca.enabled=true and harmonic.enabled=true are exclusive: both build the leader slots")
+	}
+	if jitoConfig, err = loadJitoSettings(optionGetters{getString: getString, getInt64: getInt64, getBool: getBool}); err != nil {
+		return err
+	}
+	if jitoConfig.enabled && consensusMode != "validator" {
+		return fmt.Errorf("jito.enabled=true requires consensus.mode=validator")
+	}
+	if jitoConfig.enabled && harmonicConfig.enabled {
+		return fmt.Errorf("jito.enabled=true and harmonic.enabled=true are exclusive: Harmonic runs its own Block Engine session")
 	}
 
 	blockMaxRPS = getInt("block-max-rps", "block.max_rps")
@@ -2715,6 +2740,8 @@ postBootstrap:
 
 	localBlocks := make(chan *block.Block, 16)
 	var sharedGossip *gossip.Client
+	// yucaClient, if Yuca runs, takes the admin RPC's Yuca calls.
+	var yucaClient *yuca.Client
 	var validatorPrewarmBlocks []*block.Block
 	if consensusMode == "validator" {
 		if turbinePrewarm != nil {
@@ -2836,6 +2863,31 @@ postBootstrap:
 			// stops first, then Harmonic, then the TPU it submits to.
 			defer stopHarmonic()
 			leaderHooks = hooks
+		}
+		// Jito is optional. Started before Yuca, it stops after it.
+		var jitoService *jito.Service
+		var bundleTee chan *bundlepb.BundleUuid
+		if jitoConfig.enabled {
+			if yucaConfig.enabled {
+				bundleTee = make(chan *bundlepb.BundleUuid, yuca.BundleTeeCapacity)
+			}
+			service, stopJito, err := startJito(ctx, jitoConfig, validatorIdentity, validatorVoteAccount, tpuService,
+				tpuCfg.Pipeline.TxV1Enabled, bundleTee)
+			if err != nil {
+				klog.Fatalf("start Jito: %v", err)
+			}
+			defer stopJito()
+			jitoService = service
+			leaderHooks = service.Hooks()
+		}
+		if yucaConfig.enabled {
+			client, stopYuca := startYuca(ctx, yucaConfig, validatorIdentity, sharedGossip,
+				gossip.TPUSockets{QUIC: tpuAdvertise, ForwardsQUIC: tpuAdvertise}, broadcaster, tpuCfg.Pipeline.TxV1Enabled,
+				jitoService, bundleTee)
+			// The leader loop, which calls the hooks, stops first.
+			defer stopYuca()
+			leaderHooks = client
+			yucaClient = client
 		}
 
 		// Bind and validate local transports before consuming the durable clean
@@ -3051,7 +3103,7 @@ postBootstrap:
 	// Agave's admin RPC. Started after voting is enabled so the voter's
 	// identity updater is registered before any set-identity can arrive.
 	if blockstorePath != "" {
-		adminServer, err := startAdminRPC(blockstorePath, validatorIdentity, accountsDb, validatorVoteAccount, turbineStakesForSlot)
+		adminServer, err := startAdminRPC(blockstorePath, validatorIdentity, accountsDb, validatorVoteAccount, turbineStakesForSlot, yucaClient)
 		if err != nil {
 			mlog.Log.Warnf("admin RPC unavailable, set-identity is disabled: %v", err)
 		} else {

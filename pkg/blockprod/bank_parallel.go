@@ -174,7 +174,7 @@ func (b *WorkingBank) executeBundleOn(scratch *sealevel.SlotCtx, candidates []fo
 			SkipTimingMetrics: true,
 		}, nil)
 		if txErr := output.ProcessingResult.TransactionError; txErr != nil {
-			return nil, nil, BundleResult{Result: ForgeDroppedExecution, Index: idx, Err: transactionErr(txErr)}
+			return nil, nil, BundleResult{Result: ForgeDroppedExecution, Index: idx, Err: transactionErr(txErr), TxErr: txErr}
 		}
 		if output.ExecCtx == nil {
 			return nil, nil, BundleResult{Result: ForgeDroppedExecution, Index: idx, Err: errors.New("missing execution context")}
@@ -245,18 +245,24 @@ func (b *WorkingBank) CommitBundle(e *ExecutedBundle) BundleResult {
 	if err := replay.PrepareLeaderTransactionParents(b.slotCtx, e.outputs...); err != nil {
 		return BundleResult{Result: ForgeDroppedExecution, Index: -1, Err: err}
 	}
-	if !p.revertProtected && e.outputs[0].ProcessingResult.TransactionError != nil {
+	outcomes := bundleOutcomes(e.outputs)
+	if txErr := e.outputs[0].ProcessingResult.TransactionError; !p.revertProtected && txErr != nil {
 		feeInfo, err := replay.ApplyFailedTransaction(b.slotCtx, p.candidates[0].execTx, e.outputs[0])
 		if err != nil {
-			return BundleResult{Result: ForgeDroppedExecution, Index: 0, Err: err}
+			return BundleResult{Result: ForgeDroppedExecution, Index: 0, Err: err, TxErr: txErr}
 		}
 		e.outputs[0].FeeInfo = feeInfo
+		// A failed transaction lands only its fee, so its payer's balance is
+		// the bank's, not its execution's.
+		if payer, err := b.slotCtx.GetAccount(p.candidates[0].execTx.Message.AccountKeys[0]); err == nil && payer != nil {
+			outcomes[0].FeePayerLamports = payer.Lamports
+		}
 	} else if err := replay.ApplySuccessfulTransactions(b.slotCtx, e.outputs); err != nil {
 		return BundleResult{Result: ForgeDroppedExecution, Index: -1, Err: err}
 	}
 	committed = true
 	b.recordForgedLocked(p.txs, p.candidates, e.outputs, e.actual)
-	return BundleResult{Result: ForgeAccepted, Index: -1}
+	return BundleResult{Result: ForgeAccepted, Index: -1, Outcomes: outcomes}
 }
 
 // recordForgedLocked records committed transactions: their statuses, fees,

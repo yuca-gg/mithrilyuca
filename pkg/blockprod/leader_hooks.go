@@ -1,6 +1,10 @@
 package blockprod
 
-import "time"
+import (
+	"time"
+
+	"github.com/gagliardetto/solana-go"
+)
 
 // LeaderHooks observes the lifecycle of locally produced leader slots.
 //
@@ -54,9 +58,10 @@ type SlotDrainStatus struct {
 // LeaderSlotInfo describes a leader slot whose working bank is about to be
 // published.
 type LeaderSlotInfo struct {
-	Slot       uint64
-	ParentSlot uint64
-	Bank       *WorkingBank
+	Slot          uint64
+	ParentSlot    uint64
+	ParentBlockID solana.Hash
+	Bank          *WorkingBank
 	// WindowStartSlot and WindowEndSlot bound the ParentReady leader window
 	// that contains Slot. Both are zero outside a ParentReady window.
 	WindowStartSlot uint64
@@ -78,6 +83,7 @@ func (l *LeaderLoop) leaderSlotInfoLocked(slot, parentSlot uint64, bank *Working
 	info := LeaderSlotInfo{
 		Slot:             slot,
 		ParentSlot:       parentSlot,
+		ParentBlockID:    l.activeParentID,
 		Bank:             bank,
 		Start:            l.now(),
 		End:              l.productionWindowDeadlineLocked(slot),

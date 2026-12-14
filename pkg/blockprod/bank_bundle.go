@@ -33,6 +33,39 @@ type BundleResult struct {
 	Index int
 	// Err describes why that transaction failed, when it was executed.
 	Err error
+	// TxErr is that transaction's execution error, when it has one.
+	TxErr *replay.TransactionError
+	// Outcomes describes each transaction of a bundle CommitBundle landed.
+	Outcomes []TransactionOutcome
+}
+
+// TransactionOutcome is what a committed transaction of a bundle did.
+type TransactionOutcome struct {
+	ComputeUnits           uint64
+	LoadedAccountsDataSize uint32
+	// FeePayerLamports is the fee payer's balance after the transaction.
+	FeePayerLamports uint64
+	Succeeded        bool
+}
+
+// bundleOutcomes describes executed transactions before they are applied,
+// while each execution context still holds its own post-transaction accounts.
+func bundleOutcomes(outputs []replay.LoadAndExecuteTransactionOutput) []TransactionOutcome {
+	outcomes := make([]TransactionOutcome, len(outputs))
+	for idx, output := range outputs {
+		execCU, _ := actualExecutionUsage(output)
+		outcomes[idx] = TransactionOutcome{
+			ComputeUnits:           execCU,
+			LoadedAccountsDataSize: output.LoadedAccountsDataSize,
+			Succeeded:              output.ProcessingResult.TransactionError == nil,
+		}
+		if output.ExecCtx != nil {
+			if accts := output.ExecCtx.TransactionContext.Accounts.Accounts; len(accts) > 0 && accts[0] != nil {
+				outcomes[idx].FeePayerLamports = accts[0].Lamports
+			}
+		}
+	}
+	return outcomes
 }
 
 // ForgeBundle forges a bundle all or nothing, under the bank lock throughout.

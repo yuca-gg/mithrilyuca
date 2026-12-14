@@ -36,16 +36,17 @@ func (c *Client) SetIdentityFromBytes(key []byte, requireTower, requireVoteHisto
 	for i, b := range key {
 		values[i] = int(b)
 	}
-	return c.call("setIdentityFromBytes", []any{values, requireTower, requireVoteHistory})
+	return c.call("setIdentityFromBytes", []any{values, requireTower, requireVoteHistory}, nil)
 }
 
 // SetIdentity asks the node to read its new identity from keypairFile, which
 // the node process must be able to read.
 func (c *Client) SetIdentity(keypairFile string, requireTower, requireVoteHistory bool) error {
-	return c.call("setIdentity", []any{keypairFile, requireTower, requireVoteHistory})
+	return c.call("setIdentity", []any{keypairFile, requireTower, requireVoteHistory}, nil)
 }
 
-func (c *Client) call(method string, params []any) error {
+// call runs method and decodes its result into result, unless nil.
+func (c *Client) call(method string, params []any, result any) error {
 	c.nextID++
 	id, err := json.Marshal(c.nextID)
 	if err != nil {
@@ -68,6 +69,11 @@ func (c *Client) call(method string, params []any) error {
 	}
 	if resp.Error != nil {
 		return resp.Error
+	}
+	if result != nil && resp.Result != nil {
+		if err := json.Unmarshal(*resp.Result, result); err != nil {
+			return fmt.Errorf("decode %s result: %w", method, err)
+		}
 	}
 	return nil
 }

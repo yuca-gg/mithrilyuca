@@ -2,6 +2,7 @@ package harmonic
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -136,7 +137,9 @@ func (c *TipCrank) TipDistributionAccount(epoch uint64) (solana.PublicKey, uint8
 
 // Build returns the crank for the slot whose bank is state, or no
 // transactions when the tip state is already right. memo is the 3-byte
-// strategy code recorded when the tip receiver changes.
+// strategy code recorded when the tip receiver changes. An empty memo builds
+// jito-solana's crank instead: no memo instruction, and a random read-only
+// account on the block builder change so two cranks in one blockhash differ.
 func (c *TipCrank) Build(state TipState, fee FeeInfo, memo string) ([]*solana.Transaction, error) {
 	if fee.Pubkey.IsZero() {
 		return nil, errNoFeeInfo
@@ -166,11 +169,18 @@ func (c *TipCrank) Build(state TipState, fee FeeInfo, memo string) ([]*solana.Tr
 		instructions = append(instructions, []solana.Instruction{c.initTipDistributionAccount(tda, bump, payer)})
 	}
 	if needChange {
-		instructions = append(instructions, []solana.Instruction{
-			c.changeTipReceiver(config, tda, payer),
-			c.changeBlockBuilder(config, tda, fee, payer),
-			solana.NewInstruction(memoProgram, solana.AccountMetaSlice{}, []byte(memo)),
-		})
+		change := []solana.Instruction{c.changeTipReceiver(config, tda, payer)}
+		if memo == "" {
+			var distinct solana.PublicKey
+			if _, err := rand.Read(distinct[:]); err != nil {
+				return nil, err
+			}
+			change = append(change, c.changeBlockBuilder(config, tda, fee, payer, solana.NewAccountMeta(distinct, false, false)))
+		} else {
+			change = append(change, c.changeBlockBuilder(config, tda, fee, payer),
+				solana.NewInstruction(memoProgram, solana.AccountMetaSlice{}, []byte(memo)))
+		}
+		instructions = append(instructions, change)
 	}
 	key := solana.PrivateKey(signer.PrivateKey())
 	txs := make([]*solana.Transaction, 0, len(instructions))
@@ -223,12 +233,12 @@ func (c *TipCrank) changeTipReceiver(config TipPaymentConfig, tda, payer solana.
 		append([]byte(nil), changeTipReceiverDiscriminator...))
 }
 
-func (c *TipCrank) changeBlockBuilder(config TipPaymentConfig, tda solana.PublicKey, fee FeeInfo, payer solana.PublicKey) solana.Instruction {
+func (c *TipCrank) changeBlockBuilder(config TipPaymentConfig, tda solana.PublicKey, fee FeeInfo, payer solana.PublicKey, extra ...*solana.AccountMeta) solana.Instruction {
 	data := append([]byte(nil), changeBlockBuilderDiscriminator...)
 	data = binary.LittleEndian.AppendUint64(data, fee.Commission)
 	// The tip receiver changed in the instruction before.
 	return solana.NewInstruction(c.cfg.TipPaymentProgram,
-		c.tipPaymentAccounts(tda, config.BlockBuilder, fee.Pubkey, payer), data)
+		append(c.tipPaymentAccounts(tda, config.BlockBuilder, fee.Pubkey, payer), extra...), data)
 }
 
 // MemoForStrategy is the 3-byte code a Harmonic crank records for strategy.

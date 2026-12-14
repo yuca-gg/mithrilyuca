@@ -17,6 +17,7 @@ import (
 	"github.com/Overclock-Validator/mithril/cmd/mithril/statecmd"
 	"github.com/Overclock-Validator/mithril/cmd/mithril/statuscmd"
 	"github.com/Overclock-Validator/mithril/cmd/mithril/timingscmd"
+	"github.com/Overclock-Validator/mithril/cmd/mithril/yucacmd"
 	"github.com/Overclock-Validator/mithril/pkg/config"
 	"github.com/spf13/cobra"
 	"k8s.io/klog/v2"
@@ -66,6 +67,7 @@ func init() {
 		&statuscmd.StatusCmd,       // Node status
 		&dashboardcmd.DashboardCmd, // Interactive dashboard
 		setidentitycmd.Command(),   // Admin RPC: set the running validator's identity
+		yucacmd.Command(),          // Admin RPC: the running validator's Yuca client
 	)
 }
 

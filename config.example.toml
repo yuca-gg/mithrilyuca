@@ -443,6 +443,85 @@ name = "mithril"
     num_workers = 8
 
 # ============================================================================
+# [yuca] - Yuca block builder (optional, consensus.mode = "validator")
+# ============================================================================
+#
+# When enabled, the validator keeps a session with a primary Yuca builder and,
+# optionally, a secondary: it authenticates with the validator identity,
+# reports each leader slot's state to the active builder and executes its
+# atomic batches in that slot, with local TPU scheduling closed. The active
+# builder is the first, primary then secondary, whose session is live with a
+# usable TPU in its config and that is not on standby; the primary if both
+# build. A leader slot is the active builder's as it starts; otherwise, or as
+# soon as that builder stops being active or the other replaces it, the
+# validator builds the slot itself, and the new builder starts at the next
+# slot. While a builder is active, gossip advertises its TPU, kept for 5 s
+# after none is, and leader shreds also go to its shred receivers. Builder
+# failures never stop the validator. `mithril yuca` changes the builders,
+# or disables the client, at run time. Cannot be enabled together with
+# [harmonic].
+#
+# The builders also need [jito]: their slots start with the tip crank, which
+# names the block builder the Block Engine reports, so no builder is active
+# until the Block Engine has reported one. Without [jito] the validator builds
+# every slot itself. Every Block Engine bundle is copied to the active builder
+# over ForwardBundles streams. Bundles pending when the builder takes the
+# block are deleted; those that arrive while it owns the block are kept and
+# run first, in order, when the block comes back to this validator.
+# See docs/yuca.md.
+# Every key has a flag: --yuca-<key>, e.g. --yuca-builder.
+
+[yuca]
+    enabled = false
+    # Primary builder gRPC address, host:port, plaintext. Required when
+    # enabled. The host must resolve to a unicast IPv4 address.
+    builder = ""
+    # Secondary builder, host:port, optional: another builder than the
+    # primary, by name and by address.
+    secondary_builder = ""
+    # Threads executing batches that do not conflict on accounts in parallel
+    # (1-64). Conflicting batches always execute in arrival order.
+    num_workers = 8
+    # ForwardBundles streams carrying Block Engine bundles to the builder
+    # (1-4). A stream that ends opens again 1 s later.
+    bundle_streams = 1
+
+# ============================================================================
+# [jito] - Jito Block Engine (optional, consensus.mode = "validator")
+# ============================================================================
+#
+# When enabled, the validator keeps an authenticated session with a Jito
+# Block Engine: its packets go into the TPU and its bundles run in this
+# validator's own leader slots beside the TPU, in the order they arrive, each
+# all or nothing. Before a slot's first bundle the tip crank points the tip
+# accounts at this validator's tip distribution account and names the block
+# builder the Block Engine reports (refreshed every 10 minutes); no bundle
+# runs in a slot until it lands. Bundles naming the tip payment program are
+# refused. Block Engine failures never stop the validator; it reconnects with
+# backoff. Cannot be enabled together with [harmonic], which runs its own
+# Block Engine session. With [yuca], see that section.
+# Every key has a flag: --jito-<key>, e.g. --jito-block-engine-url.
+
+[jito]
+    enabled = false
+    # Block Engine gRPC endpoint (http:// or https://), required when enabled.
+    block_engine_url = ""
+    # Optional TLS server name override for the Block Engine.
+    block_engine_tls_domain = ""
+    # Development only: false disables TLS certificate verification.
+    tls_cert_verify = true
+
+    # Tip programs, required when enabled. Jito's mainnet programs:
+    #   tip_payment_program          = "T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt"
+    #   tip_distribution_program     = "4R3gSG8BpU4t19KYj8CfnbtRpnT8gtk4dvTHxVRwc2r7"
+    #   merkle_root_upload_authority = "8F4jGUmxF36vQ6yabnsxX6AQVXdKBhs8kGSUuRKSg8Xt"
+    tip_payment_program = ""
+    tip_distribution_program = ""
+    merkle_root_upload_authority = ""
+    # Validator commission on tips, in basis points (0-10000).
+    commission_bps = 0
+
+# ============================================================================
 # [consensus] - Alpenglow Consensus
 # ============================================================================
 #
