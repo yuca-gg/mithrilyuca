@@ -39,7 +39,8 @@ const (
 	socketTagTPUVoteQuic     = 12
 	socketTagAlpenglow       = 13
 
-	versionClientMithril = 15
+	// MithrilYuca advertises its own client ID, not upstream Mithril's 15.
+	versionClientMithril = 19
 )
 
 const (
